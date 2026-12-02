@@ -18,6 +18,8 @@ from sliderule import earthdata
 from qgis.PyQt.QtCore import pyqtSignal
 from qgis.core import QgsTask
 
+from .sliderule_auth import is_auth_error
+
 
 ATL03_INVALID_EXTENTS_PARAMETER = "pass_invalid"
 
@@ -158,13 +160,7 @@ class ATL03DownloadTask(QgsTask):
             if self.isCanceled():
                 return False
 
-            initialized = sliderule.init(
-                url="slideruleearth.io",
-                verbose=False,
-                rethrow=True,
-            )
-            if initialized is False:
-                raise RuntimeError("SlideRule initialization failed.")
+            self.session = self.auth.connect()
 
             self.setProgress(7)
             if self.isCanceled():
@@ -271,6 +267,12 @@ class ATL03DownloadTask(QgsTask):
             self.error_message = f"{type(error).__name__}: {error}"
             self.error_traceback = traceback.format_exc()
             return False
+        finally:
+            session = getattr(self, "session", None)
+            if session is not None:
+                session.session.close()
+                self.session = None
+
 
     @staticmethod
     def _coerce_result(
@@ -352,12 +354,24 @@ class ATL03DownloadTask(QgsTask):
                 self.request_attempts.append(
                     f"cmr:{label}:attempt_{attempt}"
                 )
-                resources = earthdata.cmr(
-                    short_name="ATL03",
-                    version="007",
-                    polygon=polygon,
-                    time_start=time_start,
-                    time_end=time_end,
+                # SlideRule 5.5.0 earthdata.cmr() uses the SDK's global
+                # session and does not accept a session argument. Submit the
+                # equivalent CMR request through this task's authorized session.
+                query = {
+                    "api": "cmr",
+                    "cmr": {"version": "007"},
+                    "short_name": "ATL03",
+                    "poly": polygon,
+                    "t0": time_start,
+                    "t1": time_end,
+                    "with_meta": False,
+                }
+                max_resources = earthdata.MaxRequestedResources
+                if max_resources is not None:
+                    query["max_resources"] = max_resources
+                resources = self.auth.request(
+                    self.session, sliderule.source,
+                    "earthdata", query, rethrow=True,
                 )
                 if resources is None:
                     return []
@@ -416,6 +430,8 @@ class ATL03DownloadTask(QgsTask):
             )
             self.discovery_variant = "CMR exact AOI polygon"
         except Exception as exact_error:
+            if is_auth_error(exact_error):
+                raise
             self._emit_progress_message(
                 "The exact CMR polygon query failed; retrying discovery "
                 "with the AOI bounding box only. The exact polygon will still "
@@ -429,7 +445,9 @@ class ATL03DownloadTask(QgsTask):
                     label="bounding_box_fallback",
                 )
                 self.discovery_variant = "CMR AOI bounding-box fallback"
-            except Exception:
+            except Exception as fallback_error:
+                if is_auth_error(fallback_error):
+                    raise
                 raise RuntimeError(
                     "ATL03 granule discovery failed for both the exact AOI "
                     "and its bounding box. The original CMR error was: "
@@ -482,7 +500,7 @@ class ATL03DownloadTask(QgsTask):
                 request_parameters = self._fresh_sliderule_parameters(
                     parameters
                 )
-                result = sliderule.run(
+                result = self.auth.request(self.session, sliderule.run,
                     "atl03x",
                     request_parameters,
                     resources=[resource],

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.6 — Multiple-shapefile AOI import, model tide report observation dates and automatic report basemap
+
+- Add **Import polygon shapefile(s)** for one or more polygon shapefiles, including multipart features; transform to WGS 84 and process each exterior polygon independently with the selected product, period and filters.
+- Use separate output GeoPackages and reports in a collision-safe batch folder, with progress, cancellation and a JSON summary of completed, empty, failed and unattempted areas. Reject missing CRS, invalid geometry, interior rings and unsplit antimeridian-crossing areas rather than guessing the request geometry. Overlapping areas may return duplicates across files.
+- Generate a self-contained AOI overview even when the QGIS project has no visible basemap: prefer a usable existing raster/vector-tile background; otherwise request a static NASA GIBS WMS map with OpenStreetMap reference layers and credits, with a bounded network wait and generalized local QGIS world-map fallback. Do not add layers to or change the project. No change to scientific downloads or output data.
+- Report the earliest and latest parseable source observation timestamps (UTC) across all records and batches, independently of GeoPackage row order.
+- Distinguish source observation dates from the report generation timestamp. No change to the tide prediction or depth correction formula.
+
+## 0.10.5 — ATL03 authenticated CMR discovery
+
+- Route ATL03 CMR discovery through the existing authenticated per-download session instead of the unauthenticated SDK global session. Preserve ATL03 Version 007, AOI, date filters and resource limits.
+- Propagate authentication errors without attempting an unnecessary bounding-box fallback; preserve the fallback for non-authentication errors.
+- No changes to ATL08, ATL13 or ATL24 download logic.
+
+## 0.10.4 — SlideRule authentication compatibility
+
+- Add GitHub device sign-in in the Data Explorer interface with a cancellable background task, code display, browser launch and local sign-out.
+- Reuse the credential in memory while valid; use a fresh explicitly authenticated SDK session for each download and all its SlideRule requests.
+- Check expiry and server acceptance, and require a new sign-in if the server rejects the token. No credentials are written to disk by IDE.
+- Keep SlideRule 5.5.0 and the existing scientific workflows, parameters and output formats unchanged.
+- Live QGIS/SlideRule downloads must be revalidated before publishing this test package.
+
 ## 0.10.3
 
 - Fixed Windows `h5py` / HDF5 DLL conflicts in the local HDF5 Converter.

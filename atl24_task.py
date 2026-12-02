@@ -13,6 +13,7 @@ import pandas as pd
 import sliderule
 
 from qgis.core import QgsTask
+from .sliderule_auth import is_auth_error
 
 
 class ATL24DownloadTask(QgsTask):
@@ -75,16 +76,7 @@ class ATL24DownloadTask(QgsTask):
             if self.isCanceled():
                 return False
 
-            initialized = sliderule.init(
-                url="slideruleearth.io",
-                verbose=False,
-                rethrow=True,
-            )
-
-            if initialized is False:
-                raise RuntimeError(
-                    "SlideRule initialization failed."
-                )
+            self.session = self.auth.connect()
 
             self.setProgress(15)
 
@@ -135,6 +127,12 @@ class ATL24DownloadTask(QgsTask):
             )
             self.error_traceback = traceback.format_exc()
             return False
+        finally:
+            session = getattr(self, "session", None)
+            if session is not None:
+                session.session.close()
+                self.session = None
+
 
     @staticmethod
     def _coerce_result(
@@ -174,7 +172,7 @@ class ATL24DownloadTask(QgsTask):
             )
 
             try:
-                result = sliderule.run(
+                result = self.auth.request(self.session, sliderule.run,
                     "atl24x",
                     copy.deepcopy(parameters),
                     resources=resources,
@@ -470,12 +468,14 @@ class ATL24DownloadTask(QgsTask):
                 )
 
         try:
-            response = sliderule.source(
+            response = self.auth.request(self.session, sliderule.source,
                 "ams/ATL24",
                 query,
                 rethrow=True,
             )
         except Exception as error:
+            if is_auth_error(error):
+                raise
             raise RuntimeError(
                 "SlideRule could not list ATL24 Version 2 granules for "
                 "automatic batching. Retry later or use a shorter date "

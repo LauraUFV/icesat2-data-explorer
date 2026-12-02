@@ -70,7 +70,7 @@ def export_model_tide_report(output_path: str, data: dict[str, Any]) -> Path:
         ("Tide model", data.get("model_id")),
         ("Interpolation", data.get("method")),
         (
-            "Date range",
+            "Source observation dates (UTC)",
             date_range_text(
                 data.get("first_time_utc"),
                 data.get("last_time_utc"),
@@ -145,8 +145,8 @@ def export_model_tide_report(output_path: str, data: dict[str, Any]) -> Path:
                 )
             ),
         ),
-        ("First input time (UTC)", data.get("first_time_utc")),
-        ("Last input time (UTC)", data.get("last_time_utc")),
+        ("Earliest source observation (UTC)", data.get("first_time_utc")),
+        ("Latest source observation (UTC)", data.get("last_time_utc")),
     ]
     warnings = [str(v) for v in data.get("warnings", [])]
     warning_html = '<p>No warnings were reported.</p>' if not warnings else '<ul>' + ''.join('<li>' + html.escape(v) + '</li>' for v in warnings) + '</ul>'
@@ -181,7 +181,8 @@ def export_model_tide_report(output_path: str, data: dict[str, Any]) -> Path:
     {attribute_dictionary('MODEL_TIDE', data.get('field_schema', []) or [], {}, _definition)}</section>
     <section><h2>Warnings</h2>{warning_html}</section>
     <section><h2>Scientific notes</h2><ul>
-    <li>The modeled tide is evaluated for each photon longitude, latitude and UTC timestamp.</li>
+    <li>The modeled tide is evaluated for each valid photon longitude, latitude and UTC timestamp.</li>
+    <li>The source observation date range uses the earliest and latest parseable UTC timestamps across the source records, independently of row order or tide prediction validity.</li>
     <li><code>depth_tide_corrected_m</code> is calculated only where both source depth and model tide are valid.</li>
     <li>No chart-datum transformation is applied.</li><li>Atmospheric pressure, wind setup, discharge and storm surge are not represented.</li>
     <li>The original ATL24 depth is preserved.</li></ul></section>

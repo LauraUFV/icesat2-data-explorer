@@ -64,23 +64,14 @@ class ATL13DownloadTask(QgsTask):
             if self.isCanceled():
                 return False
 
-            initialized = sliderule.init(
-                url="slideruleearth.io",
-                verbose=False,
-                rethrow=True,
-            )
-
-            if initialized is False:
-                raise RuntimeError(
-                    "SlideRule initialization failed."
-                )
+            self.session = self.auth.connect()
 
             self.setProgress(15)
 
             if self.isCanceled():
                 return False
 
-            result = sliderule.run(
+            result = self.auth.request(self.session, sliderule.run,
                 "atl13x",
                 self.parameters,
             )
@@ -133,6 +124,12 @@ class ATL13DownloadTask(QgsTask):
             self.error_message = f"{type(error).__name__}: {error}"
             self.error_traceback = traceback.format_exc()
             return False
+        finally:
+            session = getattr(self, "session", None)
+            if session is not None:
+                session.session.close()
+                self.session = None
+
 
     def _prepare_output(
         self,

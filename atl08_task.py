@@ -59,23 +59,14 @@ class ATL08DownloadTask(QgsTask):
             if self.isCanceled():
                 return False
 
-            initialized = sliderule.init(
-                url="slideruleearth.io",
-                verbose=False,
-                rethrow=True,
-            )
-
-            if initialized is False:
-                raise RuntimeError(
-                    "SlideRule initialization failed."
-                )
+            self.session = self.auth.connect()
 
             self.setProgress(15)
 
             if self.isCanceled():
                 return False
 
-            result = sliderule.run(
+            result = self.auth.request(self.session, sliderule.run,
                 "atl08x",
                 self.parameters,
             )
@@ -149,6 +140,12 @@ class ATL08DownloadTask(QgsTask):
             )
 
             return False
+        finally:
+            session = getattr(self, "session", None)
+            if session is not None:
+                session.session.close()
+                self.session = None
+
 
     def _prepare_output(
         self,

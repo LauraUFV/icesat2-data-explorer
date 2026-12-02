@@ -125,7 +125,7 @@ class ICESat2Dialog(QDialog):
         )
 
         self.data_source_label = QLabel(
-            "SlideRule — NASA Earthdata Login not required"
+            "SlideRule — GitHub sign-in required"
         )
 
         # ------------------------------------------------------------------
@@ -147,10 +147,24 @@ class ICESat2Dialog(QDialog):
 
         self.download_support_note = QLabel(
             "Required once per QGIS installation for ATL03, ATL08, ATL13 and ATL24 downloads. "
-            "No NASA Earthdata Login is required."
+            "GitHub sign-in is required for downloads; no NASA Earthdata Login is needed."
         )
         self.download_support_note.setWordWrap(True)
         self.download_support_note.setProperty("muted", True)
+
+        self.auth_status_label = QLabel("Not authenticated")
+        self.auth_status_label.setWordWrap(True)
+        self.auth_button = QPushButton("Sign in with GitHub")
+        self.auth_signout_button = QPushButton("Sign out")
+        self.auth_signout_button.setEnabled(False)
+        self.auth_code = QLineEdit()
+        self.auth_code.setReadOnly(True)
+        self.auth_code.setPlaceholderText("Authorization code")
+        self.auth_code.hide()
+        self.auth_browser_button = QPushButton("Open GitHub")
+        self.auth_browser_button.hide()
+        self.auth_copy_button = QPushButton("Copy code")
+        self.auth_copy_button.hide()
 
         # ------------------------------------------------------------------
         # Dates
@@ -227,6 +241,19 @@ class ICESat2Dialog(QDialog):
         )
         self.selected_polygon_note.setWordWrap(True)
         self.selected_polygon_note.setProperty("muted", True)
+
+        self.import_polygon_files_button = QPushButton("Import polygon shapefile(s)...")
+        self.import_polygon_files_button.setToolTip(
+            "Select one or more polygon shapefiles. All polygon features and multipart "
+            "components are processed individually using the same download settings."
+        )
+        self.import_polygon_note = QLabel(
+            "For multiple areas, import one or more .shp files. Each polygon is downloaded "
+            "separately, with its own GeoPackage and report in a new output folder. "
+            "Editing coordinates or choosing another AOI replaces the imported areas."
+        )
+        self.import_polygon_note.setWordWrap(True)
+        self.import_polygon_note.setProperty("muted", True)
 
         self.aoi_type_label = QLabel(
             "Area type: bounding box"
@@ -697,6 +724,7 @@ class ICESat2Dialog(QDialog):
         set_button_icon(self.use_extent_button, "map_extent.svg")
         set_button_icon(self.draw_polygon_button, "polygon.svg")
         set_button_icon(self.use_selected_polygon_button, "selection.svg")
+        set_button_icon(self.import_polygon_files_button, "polygon.svg")
         set_button_icon(self.browse_button, "folder.svg")
         set_button_icon(self.run_button, "run.svg")
         set_button_icon(self.close_button, "close.svg")
@@ -992,7 +1020,7 @@ class ICESat2Dialog(QDialog):
                 "ICESat-2 Data Explorer",
                 "Download, document and visualize ICESat-2 products in QGIS.",
                 "plugin.svg",
-                "v0.10.3",
+                "v0.10.6",
             )
         )
 
@@ -1058,6 +1086,17 @@ class ICESat2Dialog(QDialog):
         )
         content_layout.addWidget(support_group)
 
+        auth_group = QGroupBox("SlideRule Authentication")
+        auth_layout = QGridLayout(auth_group)
+        auth_layout.setColumnStretch(0, 1)
+        auth_layout.addWidget(self.auth_status_label, 0, 0)
+        auth_layout.addWidget(self.auth_button, 0, 1)
+        auth_layout.addWidget(self.auth_signout_button, 0, 2)
+        auth_layout.addWidget(self.auth_code, 1, 0)
+        auth_layout.addWidget(self.auth_copy_button, 1, 1)
+        auth_layout.addWidget(self.auth_browser_button, 1, 2)
+        content_layout.addWidget(auth_group)
+
         area_group = QGroupBox("Area of interest")
         area_layout = QVBoxLayout(area_group)
 
@@ -1085,6 +1124,8 @@ class ICESat2Dialog(QDialog):
         area_layout.addLayout(area_buttons)
 
         area_layout.addWidget(self.selected_polygon_note)
+        area_layout.addWidget(self.import_polygon_files_button)
+        area_layout.addWidget(self.import_polygon_note)
 
         self.aoi_type_label.setProperty("muted", True)
         area_layout.addWidget(self.aoi_type_label)
@@ -1509,6 +1550,8 @@ class ICESat2Dialog(QDialog):
             not running
         )
 
+        self.import_polygon_files_button.setEnabled(not running)
+
         self.browse_button.setEnabled(
             not running
         )
@@ -1532,6 +1575,12 @@ class ICESat2Dialog(QDialog):
                     "ATL13",
                 )
             )
+
+    def set_polygon_batch_running(self, running: bool) -> None:
+        self.set_running(running)
+        for widget in (self.west_spin, self.east_spin, self.south_spin,
+                       self.north_spin, self.product_settings_group, self.output_path_edit):
+            widget.setEnabled(not running)
 
     def show_error(
         self,

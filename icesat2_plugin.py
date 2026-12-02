@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import math
+import re
 from typing import Any
 
-from qgis.PyQt.QtCore import QSize, Qt
-from qgis.PyQt.QtWidgets import QAction, QMenu, QMessageBox
+from qgis.PyQt.QtCore import QSize, Qt, QUrl, QTimer
+from qgis.PyQt.QtGui import QDesktopServices
+from qgis.PyQt.QtWidgets import QAction, QMenu, QMessageBox, QApplication, QFileDialog
 from qgis.core import (
     Qgis,
     QgsApplication,
@@ -30,6 +34,9 @@ from .sliderule_support import (
 )
 
 
+from .sliderule_auth import SlideRuleAuthorization, SlideRuleLoginTask, GITHUB_DEVICE_URL
+
+
 ATL03_INVALID_EXTENTS_PARAMETER = "pass_invalid"
 
 
@@ -38,7 +45,7 @@ class ICESat2DataExplorerPlugin:
     Main QGIS plugin class.
     """
 
-    PLUGIN_VERSION = "0.10.3"
+    PLUGIN_VERSION = "0.10.6"
 
     ATL24_LAYER_NAME = "atl24_bathymetry"
     ATL08_LAYER_NAME = "atl08_segments"
@@ -107,12 +114,19 @@ class ICESat2DataExplorerPlugin:
         self.model_tide_dialog = None
         self.current_task = None
         self.sliderule_install_task = None
+        self.sliderule_auth = SlideRuleAuthorization()
+        self.sliderule_login_task = None
+        self.auth_timer = QTimer(self.iface.mainWindow())
+        self.auth_timer.setInterval(15000)
+        self.auth_timer.timeout.connect(self.refresh_auth_status)
 
         self.polygon_tool = None
         self.previous_map_tool = None
 
         self.current_aoi_polygon = None
         self.current_aoi_type = "bounding box"
+        self.imported_areas = []
+        self.polygon_batch = None
 
         self.last_parameters = None
         self.last_output_path = None
@@ -302,8 +316,16 @@ class ICESat2DataExplorerPlugin:
         )
 
     def unload(self) -> None:
+        self.polygon_batch = None
+        self.auth_timer.stop()
+        self.auth_timer.deleteLater()
+        if self.sliderule_login_task is not None:
+            self.sliderule_login_task.cancel()
+            self.sliderule_login_task = None
+        self.sliderule_auth.clear()
         if self.current_task is not None:
             self.current_task.cancel()
+            self.current_task = None
 
         if self.sliderule_install_task is not None:
             self.sliderule_install_task.cancel()
@@ -374,6 +396,10 @@ class ICESat2DataExplorerPlugin:
                 self.use_selected_polygon
             )
 
+            self.dialog.import_polygon_files_button.clicked.connect(
+                self.import_polygon_files
+            )
+
             self.dialog.run_button.clicked.connect(
                 self.start_product_task
             )
@@ -386,6 +412,14 @@ class ICESat2DataExplorerPlugin:
                 self.install_or_repair_sliderule_support
             )
 
+            self.dialog.auth_button.clicked.connect(self.start_sliderule_login)
+            self.dialog.auth_signout_button.clicked.connect(self.sign_out_sliderule)
+            self.dialog.auth_browser_button.clicked.connect(self.open_github_login)
+            self.dialog.auth_copy_button.clicked.connect(
+                lambda: QApplication.clipboard().setText(self.dialog.auth_code.text())
+            )
+            self.auth_timer.start()
+
             for widget in (
                 self.dialog.west_spin,
                 self.dialog.south_spin,
@@ -397,10 +431,85 @@ class ICESat2DataExplorerPlugin:
                 )
 
         self.refresh_sliderule_support_status()
+        self.refresh_auth_status()
 
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
+
+    def refresh_auth_status(self) -> None:
+        if self.dialog is None or self.sliderule_login_task is not None:
+            return
+        ready = self.sliderule_auth.ready()
+        idle = (self.current_task is None and self.sliderule_install_task is None
+                and self.polygon_batch is None)
+        self.dialog.auth_status_label.setText(
+            "Authenticated — ready to download" if ready else "Not authenticated — sign in to download"
+        )
+        self.dialog.auth_button.setText("Refresh sign-in" if ready else "Sign in with GitHub")
+        self.dialog.auth_button.setEnabled(idle)
+        self.dialog.auth_signout_button.setEnabled(idle and ready)
+
+    def open_github_login(self) -> None:
+        QDesktopServices.openUrl(QUrl(GITHUB_DEVICE_URL))
+
+    def sign_out_sliderule(self) -> None:
+        if self.polygon_batch is not None or self.current_task is not None or self.sliderule_login_task is not None or self.sliderule_install_task is not None:
+            return
+        self.sliderule_auth.clear()
+        self.refresh_auth_status()
+
+    def start_sliderule_login(self) -> None:
+        if self.polygon_batch is not None or self.current_task is not None or self.sliderule_login_task is not None or self.sliderule_install_task is not None:
+            return
+        if self.refresh_sliderule_support_status()[0] != "ready":
+            self.dialog.show_information("Install or repair SlideRule download support before signing in.")
+            return
+        task = SlideRuleLoginTask()
+        self.sliderule_login_task = task
+        self.dialog.set_running(True)
+        self.dialog.auth_button.setEnabled(False)
+        self.dialog.auth_signout_button.setEnabled(False)
+        self.dialog.auth_status_label.setText("Requesting GitHub authorization code...")
+        self.dialog.status_label.setText("Signing in to SlideRule...")
+        task.code_ready.connect(self.show_github_code, Qt.ConnectionType.QueuedConnection)
+        task.taskCompleted.connect(lambda: self.sliderule_login_finished(task, True))
+        task.taskTerminated.connect(lambda: self.sliderule_login_finished(task, False))
+        QgsApplication.taskManager().addTask(task)
+
+    def show_github_code(self, code: str) -> None:
+        if self.dialog is None or self.sliderule_login_task is None or self.sliderule_login_task.isCanceled():
+            return
+        self.dialog.auth_code.setText(code)
+        self.dialog.auth_code.show()
+        self.dialog.auth_copy_button.show()
+        self.dialog.auth_browser_button.show()
+        self.dialog.auth_status_label.setText("Enter the code below at github.com/login/device and authorize SlideRule. Waiting for approval...")
+        self.open_github_login()
+
+    def sliderule_login_finished(self, task, completed: bool) -> None:
+        if self.sliderule_login_task is not task:
+            return
+        self.sliderule_login_task = None
+        credential = task.credential
+        task.credential = None
+        if self.dialog is None:
+            return
+        if completed and credential and not task.isCanceled():
+            self.sliderule_auth.accept(credential)
+            self.dialog.status_label.setText("SlideRule authenticated. Click Download to start the selected product.")
+        elif task.isCanceled():
+            self.dialog.status_label.setText("Sign-in cancelled.")
+        else:
+            self.dialog.status_label.setText("SlideRule sign-in failed.")
+        self.dialog.auth_code.clear()
+        self.dialog.auth_code.hide()
+        self.dialog.auth_copy_button.hide()
+        self.dialog.auth_browser_button.hide()
+        self.dialog.set_running(False)
+        self.refresh_auth_status()
+        if not completed and not task.isCanceled():
+            self.dialog.show_error(task.error_message or "SlideRule sign-in failed. Try again.")
 
     def refresh_sliderule_support_status(self) -> tuple[str, str, str | None]:
         state, details, version = sliderule_health()
@@ -415,13 +524,15 @@ class ICESat2DataExplorerPlugin:
         return state, details, version
 
     def install_or_repair_sliderule_support(self) -> None:
+        if self.sliderule_login_task is not None:
+            return
         if self.sliderule_install_task is not None:
             self.dialog.show_information(
                 "Download-support installation is already running."
             )
             return
 
-        if self.current_task is not None:
+        if self.current_task is not None or self.polygon_batch is not None:
             self.dialog.show_error(
                 "Wait for the current processing task to finish."
             )
@@ -461,6 +572,7 @@ class ICESat2DataExplorerPlugin:
 
         task = SlideruleInstallTask()
         self.sliderule_install_task = task
+        self.refresh_auth_status()
         self.dialog.set_download_support_installing(True)
         self.dialog.status_label.setText(
             "Installing SlideRule download support..."
@@ -496,6 +608,9 @@ class ICESat2DataExplorerPlugin:
             return
 
         self.sliderule_install_task = None
+        if self.dialog is None:
+            return
+        self.refresh_auth_status()
         self.dialog.set_download_support_installing(False)
 
         if not completed or task.error_message:
@@ -546,9 +661,10 @@ class ICESat2DataExplorerPlugin:
         self,
         _value,
     ) -> None:
-        if self._setting_coordinates:
+        if self._setting_coordinates or self.polygon_batch is not None:
             return
 
+        self.clear_imported_areas()
         self.current_aoi_polygon = None
         self.current_aoi_type = "bounding box"
 
@@ -816,6 +932,7 @@ class ICESat2DataExplorerPlugin:
                 extent.yMaximum(),
             )
 
+            self.clear_imported_areas()
             self.current_aoi_polygon = (
                 self.bounding_box_to_polygon(
                     bounding_box
@@ -888,6 +1005,7 @@ class ICESat2DataExplorerPlugin:
                 geometry_wgs84
             )
 
+            self.clear_imported_areas()
             self.current_aoi_polygon = polygon
             self.current_aoi_type = "drawn polygon"
 
@@ -981,6 +1099,7 @@ class ICESat2DataExplorerPlugin:
                 geometry_wgs84
             )
 
+            self.clear_imported_areas()
             self.current_aoi_polygon = polygon
             self.current_aoi_type = "selected polygon"
 
@@ -1000,6 +1119,93 @@ class ICESat2DataExplorerPlugin:
             self.dialog.show_error(
                 f"{type(error).__name__}: {error}"
             )
+
+    # ------------------------------------------------------------------
+    # Multiple shapefile AOIs (separate requests, no convex hull/union)
+    # ------------------------------------------------------------------
+
+    def clear_imported_areas(self) -> None:
+        self.imported_areas = []
+        if self.dialog is not None:
+            self.dialog.aoi_type_label.setToolTip("")
+
+    def geometry_to_batch_polygons(self, geometry):
+        """Extract every polygon component without dropping smaller parts or holes."""
+        if geometry.isNull() or geometry.isEmpty():
+            raise ValueError("Empty polygon geometry.")
+        if geometry.type() != Qgis.GeometryType.Polygon or not geometry.isGeosValid():
+            raise ValueError("Invalid polygon geometry. Run Fix geometries in QGIS first.")
+        parts = geometry.asMultiPolygon() if geometry.isMultipart() else [geometry.asPolygon()]
+        if not parts:
+            raise ValueError("No polygon components were found.")
+        result = []
+        for rings in parts:
+            if not rings or len(rings[0]) < 4:
+                raise ValueError("Invalid exterior ring.")
+            # SlideRule 5.5.0's poly parameter represents one exterior ring.
+            # Reject holes rather than silently returning data from excluded areas.
+            if len(rings) > 1:
+                raise ValueError("Interior rings (holes) are not supported by this import. "
+                                 "Split the polygon into hole-free parts before importing.")
+            points = [{"lon": float(pt.x()), "lat": float(pt.y())} for pt in rings[0]]
+            if any(not math.isfinite(pt["lon"]) or not math.isfinite(pt["lat"]) for pt in points):
+                raise ValueError("Non-finite geographic coordinates.")
+            polygon = self.normalize_sliderule_polygon(points)
+            bounds = self.polygon_extent(polygon)
+            self.validate_bounding_box(bounds)
+            if bounds[2] - bounds[0] > 180:
+                raise ValueError("Split polygons crossing the antimeridian before importing.")
+            result.append(polygon)
+        return result
+
+    def import_polygon_files(self) -> None:
+        if self.current_task is not None or self.polygon_batch is not None:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(
+            self.dialog, "Import polygon shapefiles", "", "ESRI Shapefile (*.shp)"
+        )
+        if not paths:
+            return
+        areas = []
+        try:
+            for filename in dict.fromkeys(paths):
+                path = Path(filename)
+                layer = QgsVectorLayer(str(path), path.stem, "ogr")
+                if not layer.isValid() or layer.geometryType() != Qgis.GeometryType.Polygon:
+                    raise ValueError(f"{path.name}: not a valid polygon shapefile.")
+                # Some QGIS profiles assign a default CRS to an undefined layer.
+                # Require projection metadata rather than guessing an input CRS.
+                projection_files = {sidecar.suffix.lower() for sidecar in path.parent.iterdir()
+                                    if sidecar.stem.casefold() == path.stem.casefold()}
+                if not projection_files.intersection({".prj", ".qpj"}) or not layer.crs().isValid():
+                    raise ValueError(f"{path.name}: missing or invalid CRS. Export with the correct original CRS and a .prj/.qpj file.")
+                count_before = len(areas)
+                for feature in layer.getFeatures():
+                    try:
+                        transformed = self.transform_geometry_to_wgs84(feature.geometry(), layer.crs())
+                        polygons = self.geometry_to_batch_polygons(transformed)
+                    except Exception as error:
+                        raise ValueError(f"{path.name}, feature {feature.id()}: {error}") from error
+                    for part, polygon in enumerate(polygons, 1):
+                        areas.append({"source": str(path), "feature_id": int(feature.id()),
+                                      "part": part, "polygon": polygon})
+                if len(areas) == count_before:
+                    raise ValueError(f"{path.name}: contains no polygon features.")
+            bounds = [self.polygon_extent(area["polygon"]) for area in areas]
+            self.set_dialog_bounding_box((min(b[0] for b in bounds), min(b[1] for b in bounds),
+                                          max(b[2] for b in bounds), max(b[3] for b in bounds)))
+            self.imported_areas = areas
+            self.current_aoi_polygon = None
+            self.current_aoi_type = "imported polygon shapefiles"
+            self.dialog.aoi_type_label.setText(
+                f"Area type: {len(areas):,} polygon(s) from {len(set(paths)):,} shapefile(s)"
+            )
+            self.dialog.aoi_type_label.setToolTip("\n".join(paths))
+            self.dialog.status_label.setText(
+                "Imported areas ready. Coordinates show the overall extent only; each polygon is queried separately."
+            )
+        except Exception as error:
+            self.dialog.show_error(f"Import failed: {error}\nPrevious AOI selection was not replaced.")
 
     # ------------------------------------------------------------------
     # Validation
@@ -1044,6 +1250,11 @@ class ICESat2DataExplorerPlugin:
     def get_active_sliderule_polygon(
         self,
     ) -> list[dict[str, float]]:
+        if self.polygon_batch is not None:
+            entry = self.polygon_batch["entries"][self.polygon_batch["index"]]
+            return self.normalize_sliderule_polygon(entry["polygon"])
+        if self.imported_areas:
+            raise RuntimeError("Imported areas must be processed using the polygon batch workflow.")
         if self.current_aoi_polygon is not None:
             return self.normalize_sliderule_polygon(
                 self.current_aoi_polygon
@@ -1299,7 +1510,9 @@ class ICESat2DataExplorerPlugin:
     # ------------------------------------------------------------------
 
     def start_product_task(self) -> None:
-        if self.current_task is not None:
+        if self.sliderule_login_task is not None or self.sliderule_install_task is not None:
+            return
+        if self.current_task is not None or self.polygon_batch is not None:
             self.dialog.show_error(
                 "Another task is already running."
             )
@@ -1326,6 +1539,11 @@ class ICESat2DataExplorerPlugin:
 
             return
 
+        if not self.sliderule_auth.ready():
+            self.dialog.show_information("SlideRule requires GitHub sign-in. Complete authorization, then click Download again.")
+            self.start_sliderule_login()
+            return
+
         product = self.dialog.get_selected_product()
         output_path = self.dialog.get_output_path()
 
@@ -1339,10 +1557,20 @@ class ICESat2DataExplorerPlugin:
             output_path += ".gpkg"
             self.dialog.output_path_edit.setText(output_path)
 
+        if self.imported_areas:
+            try:
+                self.start_polygon_batch(product, output_path)
+            except Exception as error:
+                self.dialog.show_error(f"Unable to start polygon batch: {error}")
+            return
+        self.launch_product_task(product, output_path)
+
+    def launch_product_task(self, product: str, output_path: str) -> None:
         try:
-            self.validate_bounding_box(
-                self.dialog.get_bounding_box()
-            )
+            if self.polygon_batch is None:
+                self.validate_bounding_box(self.dialog.get_bounding_box())
+            else:
+                self.validate_bounding_box(self.polygon_extent(self.get_active_sliderule_polygon()))
 
             if product == "ATL24":
                 try:
@@ -1524,7 +1752,9 @@ class ICESat2DataExplorerPlugin:
                     f"{product} is not implemented yet."
                 )
 
+            task.auth = self.sliderule_auth
             self.current_task = task
+            self.refresh_auth_status()
             self.last_parameters = parameters
             self.last_output_path = output_path
             self.last_product = product
@@ -1532,10 +1762,8 @@ class ICESat2DataExplorerPlugin:
 
             task.progressChanged.connect(
                 lambda value: (
-                    self.dialog.progress_bar.setValue(
-                        int(round(value))
-                    )
-                    if self.dialog is not None
+                    self.update_download_progress(value)
+                    if self.dialog is not None and self.current_task is task
                     else None
                 )
             )
@@ -1543,38 +1771,159 @@ class ICESat2DataExplorerPlugin:
             if hasattr(task, "progress_message"):
                 task.progress_message.connect(
                     lambda message: (
-                        self.dialog.status_label.setText(str(message))
-                        if self.dialog is not None
+                        self.dialog.status_label.setText(self.batch_status_prefix() + str(message))
+                        if self.dialog is not None and self.current_task is task
                         else None
                     )
                 )
 
             task.taskCompleted.connect(
-                self.task_completed
+                lambda: self.task_completed() if self.current_task is task else None
             )
             task.taskTerminated.connect(
-                self.task_terminated
+                lambda: self.task_terminated() if self.current_task is task else None
             )
 
-            self.dialog.progress_bar.setValue(0)
+            self.update_download_progress(0)
             self.dialog.set_running(True)
             self.dialog.status_label.setText(
-                f"{product} task started."
+                self.batch_status_prefix() + f"{product} task started."
             )
 
-            QgsApplication.taskManager().addTask(
-                task
-            )
+            task_id = QgsApplication.taskManager().addTask(task)
+            if self.polygon_batch is not None and not task_id:
+                raise RuntimeError("QGIS could not schedule the download task.")
 
         except Exception as error:
             self.current_task = None
-            self.dialog.set_running(False)
-            self.dialog.show_error(
-                f"{type(error).__name__}: {error}"
-            )
+            if self.polygon_batch is not None:
+                self.complete_polygon_area("failed", f"{type(error).__name__}: {error}", stop=True)
+            else:
+                self.dialog.set_running(False)
+                self.refresh_auth_status()
+                self.dialog.show_error(f"{type(error).__name__}: {error}")
+
+    def batch_status_prefix(self):
+        batch = self.polygon_batch
+        return (f"Area {batch['index'] + 1}/{len(batch['entries'])} — " if batch is not None else "")
+
+    def update_download_progress(self, value):
+        batch = self.polygon_batch
+        if batch is not None:
+            value = (batch["index"] * 100 + min(100, max(0, float(value)))) / len(batch["entries"])
+        self.dialog.progress_bar.setValue(int(round(value)))
+
+    def start_polygon_batch(self, product, output_path):
+        base = Path(output_path).expanduser().resolve()
+        # Never overwrite an existing batch or the single-file output chosen as base.
+        folder = base.parent / (base.stem + "_areas")
+        if QMessageBox.question(
+            self.dialog, "Download imported polygons",
+            f"Download {len(self.imported_areas):,} polygon(s) sequentially with the same {product} settings?\n\n"
+            f"Separate GeoPackages and reports will be created in a new folder based on:\n{folder}\n\n"
+            "Overlapping areas may contain duplicate observations across output files.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        base.parent.mkdir(parents=True, exist_ok=True)
+        suffix = 1
+        while True:
+            try:
+                folder.mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                suffix += 1
+                folder = base.parent / f"{base.stem}_areas_{suffix}"
+        entries = []
+        for i, area in enumerate(self.imported_areas, 1):
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(area["source"]).stem).strip("_")[:40] or "polygon"
+            name = f"{product}_{i:04d}_{slug}_fid{area['feature_id']}_part{area['part']}.gpkg"
+            entries.append(dict(area, output=str(folder / name), status="not_started", detail="", records=None, report=None))
+        self.polygon_batch = {"folder": str(folder), "entries": entries, "index": 0,
+                              "product": product, "start_date": self.dialog.get_start_date(),
+                              "end_date": self.dialog.get_end_date()}
+        try:
+            self.write_polygon_manifest()
+        except Exception:
+            self.polygon_batch = None
+            raise
+        self.dialog.set_polygon_batch_running(True)
+        self.refresh_auth_status()
+        self.launch_next_polygon()
+
+    def write_polygon_manifest(self):
+        batch = self.polygon_batch
+        path = Path(batch["folder"]) / "batch_summary.json"
+        temp = path.with_suffix(".tmp")
+        data = {"plugin_version": self.PLUGIN_VERSION, "product": batch["product"],
+                "start_date": batch["start_date"], "end_date": batch["end_date"],
+                "areas": batch["entries"]}
+        temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        temp.replace(path)
+
+    def launch_next_polygon(self):
+        batch = self.polygon_batch
+        entry = batch["entries"][batch["index"]]
+        if not self.sliderule_auth.ready():
+            self.finish_polygon_batch("SlideRule sign-in expired. Sign in again before retrying remaining areas.")
+            return
+        self.current_aoi_type = (f"imported polygon: {Path(entry['source']).name}, "
+                                 f"feature {entry['feature_id']}, part {entry['part']}")
+        entry["status"] = "running"
+        try:
+            self.write_polygon_manifest()
+        except Exception as error:
+            entry["status"] = "not_started"
+            self.finish_polygon_batch(f"Could not update batch summary: {error}")
+            return
+        self.launch_product_task(batch["product"], entry["output"])
+
+    def complete_polygon_area(self, status, detail="", records=None, report=None, stop=False):
+        batch = self.polygon_batch
+        entry = batch["entries"][batch["index"]]
+        entry.update(status=status, detail=detail, records=records, report=str(report) if report else None)
+        self.current_task = None
+        try:
+            self.write_polygon_manifest()
+        except Exception as error:
+            self.finish_polygon_batch(f"Could not update batch summary: {error}")
+            return
+        self.update_download_progress(100)
+        if stop or batch["index"] + 1 == len(batch["entries"]):
+            self.finish_polygon_batch(detail if stop else "")
+        else:
+            batch["index"] += 1
+            # Run after the previous task's completion signal has returned.
+            QTimer.singleShot(0, lambda: self.launch_next_polygon() if self.polygon_batch is batch else None)
+
+    def finish_polygon_batch(self, reason=""):
+        batch = self.polygon_batch
+        if batch is None:
+            return
+        self.polygon_batch = None
+        self.current_task = None
+        self.current_aoi_type = "imported polygon shapefiles"
+        entries = batch["entries"]
+        counts = {status: sum(a["status"] == status for a in entries)
+                  for status in ("completed", "no_data", "failed", "cancelled", "not_started", "running")}
+        self.dialog.set_polygon_batch_running(False)
+        self.refresh_auth_status()
+        summary = (f"Polygon batch: {counts['completed']} completed, {counts['no_data']} without data, "
+                   f"{counts['failed']} failed, {counts['cancelled']} cancelled, "
+                   f"{counts['not_started'] + counts['running']} not completed.")
+        self.dialog.status_label.setText(summary)
+        self.dialog.show_information(summary + f"\n\nOutput folder and batch_summary.json:\n{batch['folder']}"
+                                     + (f"\n\n{reason}" if reason else ""))
 
     def cancel_current_task(self) -> None:
+        if self.sliderule_login_task is not None:
+            self.sliderule_login_task.cancel()
+            self.dialog.status_label.setText("Cancelling sign-in...")
+            return
         if self.current_task is None:
+            if self.polygon_batch is not None:
+                self.finish_polygon_batch("Batch cancelled. Previously completed outputs are retained.")
             return
 
         self.current_task.cancel()
@@ -1585,14 +1934,20 @@ class ICESat2DataExplorerPlugin:
     def task_completed(self) -> None:
         task = self.current_task
         product = self.last_product
+        if self.dialog is None:
+            return
 
-        self.dialog.set_running(False)
+        if self.polygon_batch is None:
+            self.dialog.set_running(False)
 
         if task is None:
             return
+        if self.polygon_batch is not None and task.isCanceled():
+            self.complete_polygon_area("cancelled", "Batch cancelled.", stop=True)
+            return
 
         if task.result_count == 0:
-            self.dialog.progress_bar.setValue(100)
+            self.update_download_progress(100)
             self.dialog.status_label.setText(
                 f"No {product} data found."
             )
@@ -1648,12 +2003,15 @@ class ICESat2DataExplorerPlugin:
                     "area and date range."
                 )
 
-            self.dialog.show_information(
-                message
-            )
-            self.current_task = None
+            if self.polygon_batch is not None:
+                self.complete_polygon_area("no_data", message, records=0)
+            else:
+                self.dialog.show_information(message)
+                self.current_task = None
+                self.refresh_auth_status()
             return
 
+        batch_result = None
         try:
             layer = self.load_geopackage(
                 output_path=task.output_path,
@@ -1821,32 +2179,48 @@ class ICESat2DataExplorerPlugin:
 
             self.last_report_path = report_path
 
-            self.dialog.progress_bar.setValue(100)
+            self.update_download_progress(100)
             self.dialog.status_label.setText(
                 f"Completed: {task.result_count:,} records. "
                 f"Report: {report_path.name}"
             )
 
             # Keep the final window short. Detailed metadata are exported.
-            self.dialog.show_information(
-                f"{product} completed successfully.\n\n"
-                f"Records stored: {task.result_count:,}\n"
-                f"Report exported to:\n{report_path}"
-            )
+            if self.polygon_batch is not None:
+                batch_result = ("completed", "", task.result_count, report_path)
+            else:
+                self.dialog.show_information(
+                    f"{product} completed successfully.\n\n"
+                    f"Records stored: {task.result_count:,}\n"
+                    f"Report exported to:\n{report_path}"
+                )
 
         except Exception as error:
             self.dialog.status_label.setText(
                 "The output or report could not be completed."
             )
-            self.dialog.show_error(
-                f"{type(error).__name__}: {error}"
-            )
+            if self.polygon_batch is not None:
+                batch_result = ("failed", f"Output/report: {type(error).__name__}: {error}", task.result_count, None)
+            else:
+                self.dialog.show_error(f"{type(error).__name__}: {error}")
 
         finally:
             self.current_task = None
+            if self.polygon_batch is not None and batch_result is not None:
+                self.complete_polygon_area(*batch_result)
+            else:
+                self.refresh_auth_status()
 
     def task_terminated(self) -> None:
         task = self.current_task
+        if self.dialog is None:
+            return
+        if self.polygon_batch is not None and task is not None:
+            cancelled = task.isCanceled()
+            message = task.error_message or ("Batch cancelled." if cancelled else "Unknown task error.")
+            self.complete_polygon_area("cancelled" if cancelled else "failed", message,
+                                       stop=cancelled or not self.sliderule_auth.ready())
+            return
         self.dialog.set_running(False)
 
         if task is None:
@@ -1876,6 +2250,7 @@ class ICESat2DataExplorerPlugin:
             self.dialog.show_error(message)
 
         self.current_task = None
+        self.refresh_auth_status()
 
     # ------------------------------------------------------------------
     # Report
@@ -2160,6 +2535,8 @@ class ICESat2DataExplorerPlugin:
             else product
         )
 
+        if self.polygon_batch is not None:
+            display_name += " — " + Path(output_path).stem
         layer = QgsVectorLayer(
             uri,
             display_name,

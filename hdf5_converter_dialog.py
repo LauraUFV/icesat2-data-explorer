@@ -147,7 +147,7 @@ class HDF5ConverterDialog(QDialog):
                 "HDF5 Converter",
                 "Open local ICESat-2 granules and export their records.",
                 "converter.svg",
-                "v0.10.3",
+                "v0.10.6",
             )
         )
 

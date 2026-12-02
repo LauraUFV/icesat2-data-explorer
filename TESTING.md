@@ -1,6 +1,36 @@
 # Testing status
 
-## Validated
+## v0.10.6 user-reported validation (2 December 2026)
+- The maintainer reported successful QGIS tests of ATL03, ATL08, ATL13 and ATL24 downloads, multiple polygons, HDF5 conversion, interactive profiles and Model Tide, and subsequently confirmed that automatic report basemap generation worked.
+- These are user-reported functional checks, not independent benchmarks or exhaustive platform/fallback tests. Historical test notes below are retained for traceability.
+
+## v0.10.6 automatic AOI report basemap
+- User reported successful live QGIS tests of the previous v0.10.6 multipolygon build: ATL03/08/13/24 downloads, multiple polygons, HDF5, interactive profile and Model Tide.
+- Fourteen offline tests with mocked Qt/QGIS interfaces and Pillow image fixtures passed: existing basemap, empty project, vector-only project, failed project basemap, output layer exclusion, exact WMS longitude/latitude bounds and dimensions, coverage check, successful network response, error/invalid image response, timeout, overlay composition, local fallback, absent local dataset, and recovery from overlay render failure.
+- Pending: live QGIS 3.44 validation of the new static WMS request, real map rendering and fallback. This environment lacks QGIS/Qt bindings and could not reach the NASA GIBS service (DNS unavailable).
+- Verify a report with a visible basemap, a blank project, a projected CRS, and a blocked GIBS connection; confirm AOI alignment, map credits, unchanged project layers, embedded image and multi-AOI per-area report maps.
+
+## v0.10.6 multiple-shapefile AOI import
+- Offline checks executed with actual ESRI Shapefile fixtures and mocked QGIS adapters using Fiona, Shapely and pyproj: multiple features, multiple files, multipart components, UTM-to-WGS84 transformation, missing CRS, and hole rejection.
+- Mocked scheduler checks: each of the four product choices uses independent polygons and unique paths; successful, empty and failed outcomes, summary manifest, cancellation between areas, authentication expiry, and return to manual bounding-box mode.
+- Pending live validation: install in QGIS 3.44, import one multi-feature shapefile and multiple shapefiles, download each product with shared settings, inspect per-area reports/outputs, test cancellation and the original single-AOI path. No real QGIS or SlideRule download was executed in the offline tests.
+
+## v0.10.6 model tide report
+- Offline regression: unordered timestamps across multiple chunks, invalid coordinates and timestamps, single observation, and empty input; mocked tide computation and report HTML checks.
+- User reported v0.10.5 functioning, including the download workflows, but an incorrect model tide report date range.
+- Pending: live QGIS report validation with the original affected GeoPackage.
+
+## v0.10.5 ATL03 CMR fix
+- User reported successful real ATL24, ATL08 and ATL13 downloads with v0.10.4; ATL03 CMR discovery failed with an invalid token.
+- Offline regression checks cover authenticated CMR routing, query parameters, empty and failed exact-polygon fallback, transient retry, and authentication rejection/expiry.
+- Subsequently, the user reported the plugin functioning in QGIS; see v0.10.6 report issue above.
+
+## v0.10.4 authentication update
+- Offline checks: Python syntax and ZIP integrity; mocked SlideRule device authorization, expiry, rejection, cancellation and authenticated request routing.
+- Pending live QGIS validation: install ZIP, sign in with GitHub, download each of ATL03/08/13/24, repeat a download without a second sign-in, sign out and sign in again, and confirm local tools remain available.
+- The validation listed below refers to the prior release and is not a live validation of v0.10.4.
+
+## Previously validated (v0.10.3)
 - QGIS 3.44.12 LTR on Windows.
 - ATL03 Version 7 data access and one-granule-at-a-time processing.
 - Automated ATL03 retry regression check: each attempt receives an isolated parameter dictionary without a stale SlideRule Arrow-output path.

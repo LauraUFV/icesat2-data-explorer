@@ -288,6 +288,8 @@ def action_compute(args) -> int:
 
     first_time = None
     last_time = None
+    earliest_value = None
+    latest_value = None
 
     with input_csv.open(
         mode="r",
@@ -337,37 +339,30 @@ def action_compute(args) -> int:
 
             for position, row in enumerate(chunk):
                 try:
-                    longitude = float(
-                        row["longitude"]
-                    )
-                    latitude = float(
-                        row["latitude"]
-                    )
-                    time_string = str(
-                        row["time_utc"]
-                    ).strip()
+                    # The exported UTC timestamp belongs to the source record,
+                    # regardless of whether its coordinates permit a tide prediction.
+                    time_string = str(row["time_utc"]).strip()
+                    if not time_string:
+                        raise ValueError("Invalid time")
 
-                    if (
-                        not math.isfinite(longitude)
-                        or not math.isfinite(latitude)
-                        or not time_string
-                    ):
-                        raise ValueError(
-                            "Invalid coordinate or time"
-                        )
+                    normalized = time_string.replace("Z", "").replace("+00:00", "")
+                    time_value = np.datetime64(normalized, "ns")
+                    if np.isnat(time_value):
+                        raise ValueError("Invalid time")
 
-                    normalized = time_string.replace(
-                        "Z",
-                        "",
-                    ).replace(
-                        "+00:00",
-                        "",
-                    )
+                    # GeoPackage primary keys and request batches are not chronological.
+                    # Track the actual UTC extrema across all chunks, not row order.
+                    if earliest_value is None or time_value < earliest_value:
+                        earliest_value = time_value
+                        first_time = time_string
+                    if latest_value is None or time_value > latest_value:
+                        latest_value = time_value
+                        last_time = time_string
 
-                    time_value = np.datetime64(
-                        normalized,
-                        "ns",
-                    )
+                    longitude = float(row["longitude"])
+                    latitude = float(row["latitude"])
+                    if not math.isfinite(longitude) or not math.isfinite(latitude):
+                        raise ValueError("Invalid coordinate")
 
                     fids.append(row["fid"])
                     longitudes.append(longitude)
@@ -375,10 +370,6 @@ def action_compute(args) -> int:
                     times.append(time_value)
                     time_strings.append(time_string)
                     valid_positions.append(position)
-
-                    if first_time is None:
-                        first_time = time_string
-                    last_time = time_string
 
                 except Exception:
                     invalid += 1
